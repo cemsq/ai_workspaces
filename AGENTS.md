@@ -394,3 +394,77 @@ private void loginWithBypassAndAssert(UserExtension user) {
 - `MultiFactorBypass` is for password-based programmatic logins.
 - Bypass check happens **before** all MFA state checks.
 - No changes to `MultiFactorService` or `MultiFactorComponent` are needed.
+
+## Code Strategies
+
+### Generic Batch Loading with Function Extractors
+
+Accept a generic `List<T>` with `Function<T, Integer>` extractors instead of pre-processing lists of IDs. This keeps the API flexible and avoids forcing callers to transform data.
+
+```java
+@SuppressWarnings("java:S4276") // specialized function to primitive not possible due to NPE
+public <T> void loadRequisitionUnits(List<T> input,
+                                     Function<T, Integer> itemIdGetter,
+                                     Function<T, Integer> providerIdGetter) {
+```
+
+Caller usage:
+
+```java
+dataProvider.loadRequisitionUnits(items, Item::getId, i -> providerId);
+```
+
+### Cache-Miss Detection Before Batch DB Query
+
+When batch-loading into a cache, first check which keys are already cached. Only query the DB for the missing ones. Collect missing keys and unique IDs in a single pass:
+
+```java
+Set<Integer> itemIds = Sets.newHashSet();
+List<Integer> providerIds = Lists.newArrayList();
+List<IntPair> missing = Lists.newArrayList();
+for (T t : input) {
+    var key = IntPair.create(itemIdGetter.apply(t), providerIdGetter.apply(t));
+    if (requisitionUnitCache.get(key) == null) {
+        missing.add(key);
+        itemIds.add(itemId);
+        providerIds.add(providerId);
+    }
+}
+RequisitionUnits units = itemUnitSupport.getRequisitionUnits(itemIds, providerIds);
+for (IntPair key : missing) { ... }
+```
+
+### Integration Test Pattern: mockService.create + mockService.spy
+
+To test a real component while verifying internal dependency calls:
+
+- `mockService.create(Class)` creates the real component (not a mock).
+- `mockService.spy(component, DependencyClass)` wraps an internal dependency with a Mockito spy.
+
+```java
+dataProvider = mockService.create(ItemStockDataProvider.class);
+itemUnitSupport = mockService.spy(dataProvider, ItemUnitSupport.class);
+```
+
+Then use `verify()` to assert:
+
+- Batch method called with expected args: `verify(spy, times(1)).batchMethod(expectedIds, expectedProviderIds)`.
+- Individual loader NOT called: `verify(spy, times(0)).individualMethod(any(), any())`.
+- Individual loader called exactly N times for specific args.
+
+### Test Helper Methods for Readability
+
+Extract private helpers wrapping SUT calls to eliminate boilerplate:
+
+```java
+private void loadRequisitionUnits(Item ...items) {
+    dataProvider.loadRequisitionUnits(Arrays.asList(items), Item::getId, i -> providerId);
+}
+private Double getFactor(Item item) {
+    return dataProvider.getFactor(item.getId(), providerId);
+}
+private void verifyBatchLoading(Item... items) {
+    Set<Integer> itemIds = StormSets.toSet(Arrays.asList(items), Item::getId);
+    verify(itemUnitSupport, times(1)).getRequisitionUnits(itemIds, Collections.singletonList(providerId));
+}
+```
